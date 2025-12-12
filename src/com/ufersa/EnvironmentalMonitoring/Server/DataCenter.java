@@ -7,6 +7,8 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
+import java.rmi.server.RemoteServer;
+import java.rmi.server.ServerNotActiveException;
 import java.rmi.server.UnicastRemoteObject;
 import java.security.*;
 import java.time.LocalDateTime;
@@ -250,6 +252,7 @@ public class DataCenter implements DataCenterInterface{
 
     @Override
     public String generateReport(String encryptedHeader, String encryptedToken, String encryptedSensorId, String encryptedStartDate, String encryptedEndDate) {
+
         System.out.println("\n=== GERANDO RELATÓRIO (CRIPTOGRAFADO) ===");
 
         try {

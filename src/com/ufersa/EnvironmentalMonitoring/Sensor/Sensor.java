@@ -33,7 +33,16 @@ public class Sensor{
     private PublicKey edgeServerPublicKey;
     private SecretKey aesKey;
     private String authToken = null;
-    private final String authServerAddress = "localhost";
+    private final String authServerAddress = "127.0.0.1";
+
+    // Firewall configuration
+    private final String firewallAddress = "localhost";
+    private final int firewallPort = 8080;
+
+    // Service addresses (final destinations)
+    private final String locatorServiceAddress = "127.0.0.1";
+    private final int locatorServicePort = 10000;
+    private final int authServicePort = 11000;
 
     public Sensor(String id, String location){
         this.location = location;
@@ -61,16 +70,26 @@ public class Sensor{
 
     private void requestToken(){
         this.authToken = null;
-        String request = "request_token device " + this.id;
+        String payload = "request_token device " + this.id;
+
+        // Formato: DESTINO_IP:DESTINO_PORTA|PAYLOAD
+        String messageWithHeader = authServerAddress + ":" + authServicePort + "|" + payload;
+
         try {
+            byte[] messageBytes = messageWithHeader.getBytes(StandardCharsets.UTF_8);
+
+            // Enviar para FIREWALL (não mais diretamente para AuthService)
             socket.send(
                     new DatagramPacket(
-                            request.getBytes(StandardCharsets.UTF_8),
-                            request.getBytes().length,
-                            java.net.InetAddress.getByName(authServerAddress),
-                            11000
+                            messageBytes,
+                            messageBytes.length,
+                            java.net.InetAddress.getByName(firewallAddress),
+                            firewallPort
                     )
             );
+
+            System.out.println("Token request sent via Firewall to AuthService");
+
             DatagramPacket response = new DatagramPacket(new byte[256], 256);
             socket.setSoTimeout(5000);
             socket.receive(response);
@@ -88,14 +107,23 @@ public class Sensor{
         String locationTesting = this.location;
         while (true) {
             try {
-                byte[] requestBytes = ("locate " + locationTesting).getBytes(StandardCharsets.UTF_8);
+                String payload = "locate " + locationTesting;
+
+                // Formato: DESTINO_IP:DESTINO_PORTA|PAYLOAD
+                String messageWithHeader = locatorServiceAddress + ":" + locatorServicePort + "|" + payload;
+                byte[] requestBytes = messageWithHeader.getBytes(StandardCharsets.UTF_8);
+
+                // Enviar para FIREWALL (não mais diretamente para LocatorServer)
                 DatagramPacket request = new DatagramPacket(
                         requestBytes,
                         requestBytes.length,
-                        java.net.InetAddress.getByName("localhost"),
-                        10000
+                        java.net.InetAddress.getByName(firewallAddress),
+                        firewallPort
                 );
                 socket.send(request);
+
+                System.out.println("Edge Server request sent via Firewall to LocatorService");
+
                 DatagramPacket response = new DatagramPacket(new byte[1024], 1024);
                 socket.setSoTimeout(5000);
                 socket.receive(response);
@@ -185,19 +213,24 @@ public class Sensor{
             byte[] encryptedHeader = rsaCipher.doFinal(header.getBytes(StandardCharsets.UTF_8));
             String encryptedHeaderBase64 = Base64.getEncoder().encodeToString(encryptedHeader);
 
-            // Formato da mensagem: <cabeçalho_criptografado_base64>|<dados_criptografados_base64>
-            String message = encryptedHeaderBase64 + "|" + encryptedDataBase64;
+            // Formato da mensagem criptografada: <cabeçalho_criptografado_base64>|<dados_criptografados_base64>
+            String encryptedPayload = encryptedHeaderBase64 + "|" + encryptedDataBase64;
 
-            byte[] messageBytes = message.getBytes(StandardCharsets.UTF_8);
+            // Formato FINAL com cabeçalho de roteamento do Firewall: DESTINO_IP:DESTINO_PORTA|PAYLOAD
+            String messageWithRoutingHeader = edgeServerAddress + ":" + edgeServerPort + "|" + encryptedPayload;
+
+            byte[] messageBytes = messageWithRoutingHeader.getBytes(StandardCharsets.UTF_8);
+
+            // Enviar para FIREWALL (não mais diretamente para EdgeServer)
             DatagramPacket packet = new DatagramPacket(
                 messageBytes,
                 messageBytes.length,
-                java.net.InetAddress.getByName(edgeServerAddress),
-                edgeServerPort
+                java.net.InetAddress.getByName(firewallAddress),
+                firewallPort
             );
             socket.send(packet);
 
-            System.out.println("Encrypted data sent to EdgeServer.");
+            System.out.println("Encrypted data sent via Firewall to EdgeServer (" + edgeServerAddress + ":" + edgeServerPort + ")");
         } catch (Exception e) {
             System.err.println("erro ao enviar dados: " + e.getMessage());
             e.printStackTrace();
