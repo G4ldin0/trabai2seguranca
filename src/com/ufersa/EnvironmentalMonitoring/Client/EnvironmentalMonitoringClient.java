@@ -8,13 +8,18 @@ import java.net.InetAddress;
 import java.rmi.NotBoundException;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
+import java.security.*;
 import java.time.LocalDateTime;
+import java.util.Base64;
 import java.util.Scanner;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.IvParameterSpec;
 
 public class EnvironmentalMonitoringClient {
     DataCenterInterface stub;
@@ -27,6 +32,7 @@ public class EnvironmentalMonitoringClient {
     private final int registryPort;
     private final DatagramSocket socket;
     private final ScheduledExecutorService executor;
+    private String dataCenterPublicKeyBase64 = null;
 
     public EnvironmentalMonitoringClient() {
         this("admin", "admin123", "localhost", 12000, "localhost", 11000);
@@ -52,7 +58,7 @@ public class EnvironmentalMonitoringClient {
         locateDataCenterBlocking();
 
         System.out.println("Client authenticated and DataCenter located, starting loop...");
-        executor.scheduleAtFixedRate(this::loop, 0, 3, TimeUnit.SECONDS);
+        loop();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             executor.shutdownNow();
@@ -96,7 +102,9 @@ public class EnvironmentalMonitoringClient {
     // Bloqueia até localizar o DataCenter via Locator Service (UDP) e então via RMI
     private void locateDataCenterBlocking() {
         String dataCenterHost = null;
-        // First ask the locator service (UDP on port 10000) for the datacenter host
+        int dataCenterPort = -1;
+
+        // First ask the locator service (UDP on port 10000) for the datacenter info
         while (dataCenterHost == null) {
             try {
                 String locateRequest = "locate datacenter";
@@ -104,26 +112,43 @@ public class EnvironmentalMonitoringClient {
                 DatagramPacket req = new DatagramPacket(requestBytes, requestBytes.length, InetAddress.getByName(this.registryHost), 10000);
                 socket.send(req);
 
-                DatagramPacket resp = new DatagramPacket(new byte[256], 256);
+                DatagramPacket resp = new DatagramPacket(new byte[4096], 4096);
                 socket.setSoTimeout(5000);
                 socket.receive(resp);
                 String respStr = new String(resp.getData(), 0, resp.getLength(), StandardCharsets.UTF_8);
+
                 if (respStr.equals("not_found") || respStr.equals("invalid")) {
                     System.out.println("Locator service responded with: " + respStr + ", retrying in 1s...");
                     try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
                     continue;
                 }
-                dataCenterHost = respStr;
-                System.out.println("Locator answered DataCenter host: " + dataCenterHost);
+
+                // Formato da resposta: <endereço> <porta> <chave_pública_base64>
+                String[] parts = respStr.split(" ", 3);
+                if (parts.length < 3) {
+                    System.out.println("Invalid response format from Locator Service, retrying...");
+                    try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+                    continue;
+                }
+
+                dataCenterHost = parts[0];
+                dataCenterPort = Integer.parseInt(parts[1]);
+                dataCenterPublicKeyBase64 = parts[2];
+
+                System.out.println("Locator answered DataCenter info:");
+                System.out.println("  Host: " + dataCenterHost);
+                System.out.println("  Port: " + dataCenterPort);
+                System.out.println("  Public Key: " + dataCenterPublicKeyBase64.substring(0, Math.min(50, dataCenterPublicKeyBase64.length())) + "...");
+
             } catch (java.net.SocketTimeoutException e) {
                 System.out.println("No response from Locator Service, retrying...");
-            } catch (IOException e) {
+            } catch (IOException | NumberFormatException e) {
                 System.err.println("Error contacting Locator Service: " + e.getMessage());
                 try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
             }
         }
 
-        // Now use the returned host to lookup the RMI registry
+        // Now use the returned host and port to lookup the RMI registry
         while (this.stub == null) {
             try {
                 this.stub = (DataCenterInterface) LocateRegistry.getRegistry(dataCenterHost, this.registryPort).lookup("DataCenter");
@@ -150,7 +175,7 @@ public class EnvironmentalMonitoringClient {
             if (input.startsWith("report")) {
                 String[] parts = input.split(" ");
                 String sensorId = "SENSOR-001";
-                String startDate = LocalDateTime.now().minusDays(1).toString();
+                String startDate = LocalDateTime.now().minusMinutes(5).toString();
                 String endDate = LocalDateTime.now().toString();
 
                 if (parts.length == 4) {
@@ -160,15 +185,70 @@ public class EnvironmentalMonitoringClient {
                 }
 
                 try {
-                    String report = stub.generateReport(this.authToken, sensorId, startDate, endDate);
+                    // Gerar chave AES
+                    SecretKey aesKey = generateAESKey();
+
+                    // Gerar IV aleatório
+                    byte[] iv = new byte[16];
+                    SecureRandom random = new SecureRandom();
+                    random.nextBytes(iv);
+
+                    // Criptografar parâmetros com AES (incluindo o token!)
+                    String encryptedToken = encryptWithAES(this.authToken, aesKey, iv);
+                    String encryptedSensorId = encryptWithAES(sensorId, aesKey, iv);
+                    String encryptedStartDate = encryptWithAES(startDate, aesKey, iv);
+                    String encryptedEndDate = encryptWithAES(endDate, aesKey, iv);
+
+                    // Criar e criptografar cabeçalho (APENAS chave AES + IV com RSA)
+                    String encryptedHeader = createEncryptedHeader(aesKey, iv);
+
+                    // Chamar generateReport com token criptografado como primeiro parâmetro
+                    String report = stub.generateReport(encryptedHeader, encryptedToken, encryptedSensorId, encryptedStartDate, encryptedEndDate);
                     System.out.println("Received report:\n" + report);
                 } catch (RemoteException e) {
                     System.err.println("Error while requesting report: " + e.getMessage());
+                } catch (Exception e) {
+                    System.err.println("Error encrypting request: " + e.getMessage());
+                    e.printStackTrace();
                 }
             } else if (!input.equals("exit")) {
                 System.out.println("Unknown command. Please type 'report' or 'exit'.");
             }
         }
+    }
+
+    private SecretKey generateAESKey() throws NoSuchAlgorithmException {
+        KeyGenerator keyGen = KeyGenerator.getInstance("AES");
+        keyGen.init(256);
+        return keyGen.generateKey();
+    }
+
+    private String encryptWithAES(String data, SecretKey aesKey, byte[] iv) throws Exception {
+        Cipher aesCipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        aesCipher.init(Cipher.ENCRYPT_MODE, aesKey, new IvParameterSpec(iv));
+        byte[] encryptedData = aesCipher.doFinal(data.getBytes(StandardCharsets.UTF_8));
+        return Base64.getEncoder().encodeToString(encryptedData);
+    }
+
+    private String createEncryptedHeader(SecretKey aesKey, byte[] iv) throws Exception {
+        // Preparar cabeçalho: chave_aes_base64|iv_base64|algoritmo|tamanho
+        String aesKeyBase64 = Base64.getEncoder().encodeToString(aesKey.getEncoded());
+        String ivBase64 = Base64.getEncoder().encodeToString(iv);
+        String header = String.format("%s|%s|AES/CBC/PKCS5Padding|256",
+            aesKeyBase64,
+            ivBase64);
+
+        // Criptografar cabeçalho com RSA usando chave pública do DataCenter
+        byte[] dataCenterPublicKeyBytes = Base64.getDecoder().decode(dataCenterPublicKeyBase64);
+        KeyFactory keyFactory = KeyFactory.getInstance("RSA");
+        PublicKey dataCenterPublicKey = keyFactory.generatePublic(
+            new java.security.spec.X509EncodedKeySpec(dataCenterPublicKeyBytes));
+
+        Cipher rsaCipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        rsaCipher.init(Cipher.ENCRYPT_MODE, dataCenterPublicKey);
+        byte[] encryptedHeader = rsaCipher.doFinal(header.getBytes(StandardCharsets.UTF_8));
+
+        return Base64.getEncoder().encodeToString(encryptedHeader);
     }
 
     public static void main(String[] args) {

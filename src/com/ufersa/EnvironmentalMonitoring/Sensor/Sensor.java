@@ -7,11 +7,20 @@ import java.net.DatagramSocket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.spec.X509EncodedKeySpec;
 import java.time.LocalDateTime;
+import java.util.Base64;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.IvParameterSpec;
 
 public class Sensor{
     private final ThreadLocalRandom rnd;
@@ -20,6 +29,9 @@ public class Sensor{
     private final ScheduledExecutorService executor;
     private final String location;
     private String edgeServerAddress;
+    private int edgeServerPort;
+    private PublicKey edgeServerPublicKey;
+    private SecretKey aesKey;
     private String authToken = null;
     private final String authServerAddress = "localhost";
 
@@ -32,6 +44,7 @@ public class Sensor{
             socket = new DatagramSocket();
             requestToken();
             requestEdgeServer();
+            generateAESKey();
             System.out.println("Starting data capture loop...");
             executor.scheduleAtFixedRate(this::loop, 0, 3, TimeUnit.SECONDS);
             executor.scheduleAtFixedRate(this::requestToken, 10, 10, TimeUnit.MINUTES);
@@ -83,7 +96,7 @@ public class Sensor{
                         10000
                 );
                 socket.send(request);
-                DatagramPacket response = new DatagramPacket(new byte[256], 256);
+                DatagramPacket response = new DatagramPacket(new byte[1024], 1024);
                 socket.setSoTimeout(5000);
                 socket.receive(response);
                 String responseStr = new String(response.getData(), 0, response.getLength());
@@ -92,14 +105,44 @@ public class Sensor{
                     locationTesting = "location1"; // testar outra location
                     continue;
                 }
-                this.edgeServerAddress = responseStr;
-                System.out.println("Edge Server found at address: " + edgeServerAddress);
+
+                // Parse da resposta: "<endereço> <porta> <chave_pública_base64>"
+                String[] responseParts = responseStr.split(" ");
+                if (responseParts.length < 3) {
+                    System.err.println("Invalid response format from Locator Server");
+                    continue;
+                }
+
+                this.edgeServerAddress = responseParts[0];
+                this.edgeServerPort = Integer.parseInt(responseParts[1]);
+                String publicKeyBase64 = responseParts[2];
+
+                // Converter a chave pública de Base64 para PublicKey
+                byte[] publicKeyBytes = Base64.getDecoder().decode(publicKeyBase64);
+                X509EncodedKeySpec keySpec = new X509EncodedKeySpec(publicKeyBytes);
+                KeyFactory keyFactory = KeyFactory.getInstance("RSA");
+                this.edgeServerPublicKey = keyFactory.generatePublic(keySpec);
+
+                System.out.println("Edge Server found at address: " + edgeServerAddress + ":" + edgeServerPort);
+                System.out.println("Edge Server public key received and stored.");
                 break;
             } catch (SocketTimeoutException e) {
                 System.out.println("No response from Locator Server, retrying...");
-            } catch (IOException e) {
+            } catch (Exception e) {
                 System.err.println("Error requesting Edge Server: " + e.getMessage());
             }
+        }
+    }
+
+    private void generateAESKey() {
+        try {
+            KeyGenerator keyGen = KeyGenerator.getInstance("AES");
+            keyGen.init(256, new SecureRandom());
+            this.aesKey = keyGen.generateKey();
+            System.out.println("AES key generated successfully.");
+        } catch (Exception e) {
+            System.err.println("Error generating AES key: " + e.getMessage());
+            throw new RuntimeException(e);
         }
     }
 
@@ -112,13 +155,57 @@ public class Sensor{
         try {
             SampleData data = captureData();
             System.out.println("captured data: \n" + data);
-            String dataStr = data.toString(); // TODO: criptografar
-            String message = this.authToken + ";" + dataStr;
-            socket.send(new DatagramPacket(message.getBytes(StandardCharsets.UTF_8), message.getBytes().length,
-                    java.net.InetAddress.getByName(edgeServerAddress), 9090));
+
+            // Gerar IV aleatório para esta mensagem (16 bytes para AES)
+            byte[] iv = new byte[16];
+            SecureRandom random = new SecureRandom();
+            random.nextBytes(iv);
+
+            // Criptografar os dados com AES/CBC/PKCS5Padding
+            Cipher aesCipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            aesCipher.init(Cipher.ENCRYPT_MODE, aesKey, new IvParameterSpec(iv));
+            byte[] encryptedData = aesCipher.doFinal(data.toString().getBytes(StandardCharsets.UTF_8));
+
+            // Codificar dados criptografados e IV em Base64
+            String encryptedDataBase64 = Base64.getEncoder().encodeToString(encryptedData);
+            String ivBase64 = Base64.getEncoder().encodeToString(iv);
+
+            // Preparar cabeçalho: token + chave AES + IV + algoritmo + tamanho da chave
+            String aesKeyBase64 = Base64.getEncoder().encodeToString(aesKey.getEncoded());
+            String header = String.format("%s|%s|%s|%s|%d",
+                this.authToken,
+                aesKeyBase64,
+                ivBase64,
+                aesKey.getAlgorithm(),
+                aesKey.getEncoded().length * 8);
+
+            // Criptografar cabeçalho com RSA usando chave pública do EdgeServer
+            Cipher rsaCipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+            rsaCipher.init(Cipher.ENCRYPT_MODE, edgeServerPublicKey);
+            byte[] encryptedHeader = rsaCipher.doFinal(header.getBytes(StandardCharsets.UTF_8));
+            String encryptedHeaderBase64 = Base64.getEncoder().encodeToString(encryptedHeader);
+
+            // Formato da mensagem: <cabeçalho_criptografado_base64>|<dados_criptografados_base64>
+            String message = encryptedHeaderBase64 + "|" + encryptedDataBase64;
+
+            byte[] messageBytes = message.getBytes(StandardCharsets.UTF_8);
+            DatagramPacket packet = new DatagramPacket(
+                messageBytes,
+                messageBytes.length,
+                java.net.InetAddress.getByName(edgeServerAddress),
+                edgeServerPort
+            );
+            socket.send(packet);
+
+            System.out.println("Encrypted data sent to EdgeServer.");
         } catch (Exception e) {
             System.err.println("erro ao enviar dados: " + e.getMessage());
+            e.printStackTrace();
         }
+    }
+
+    public int getEdgeServerPort() {
+        return edgeServerPort;
     }
 
     private SampleData captureData(){
@@ -150,7 +237,30 @@ public class Sensor{
         );
     }
 
-    public static void main(String[] args) {
-        new Sensor("SENSOR-001", "location1");
+
+    public static class Mains {
+        public static class main1 {
+            public static void main(String[] args) {
+                new Sensor("SENSOR-001", "location1");
+            }
+        }
+
+        public static class main2 {
+            public static void main(String[] args) {
+                new Sensor("SENSOR-002", "location1");
+            }
+        }
+
+        public static class main3 {
+            public static void main(String[] args) {
+                new Sensor("SENSOR-003", "location2");
+            }
+        }
+
+        public static class main4 {
+            public static void main(String[] args) {
+                new Sensor("SENSOR-004", "location2");
+            }
+        }
     }
 }

@@ -80,6 +80,7 @@ public class AuthService {
 
                                 String token = Jwts.builder()
                                         .setSubject(request[2])
+                                        .claim("role", "sensor")
                                         .setIssuedAt(new Date())
                                         .setExpiration(new Date(System.currentTimeMillis() + 600000)) // 10 minutos de validade
                                         .signWith(key)
@@ -121,7 +122,8 @@ public class AuthService {
 
                                 token = Jwts.builder()
                                         .setSubject(request[2])
-                                        .claim("role", "sensor")
+                                        .claim("role", "client")
+                                        .claim("password", request[3])
                                         .setIssuedAt(new Date())
                                         .setExpiration(new Date(System.currentTimeMillis() + 600000)) // 10 minutos de validade
                                         .signWith(key)
@@ -165,6 +167,7 @@ public class AuthService {
                         String token = Jwts.builder()
                                 .setSubject(request[1])
                                 .claim("role", "client")
+                                .claim("password", request[2])
                                 .setIssuedAt(new Date())
                                 .setExpiration(new Date(System.currentTimeMillis() + 600000)) // 10 minutos de validade
                                 .signWith(key)
@@ -230,7 +233,7 @@ public class AuthService {
                             .getBody();
                     String id = claims.getSubject();
                     switch ((String) claims.get("role")){
-                        case "client":
+                        case "sensor":
                             if (!sensorIds.contains(id)) {
                                 System.out.println("Invalid sensor ID in token: " + id);
                                 writer.write("invalid_sensor\n");
@@ -239,7 +242,7 @@ public class AuthService {
                                 continue;
                             }
                             break;
-                        case "sensor":
+                        case "client":
                             if (!clientCredentials.containsKey(id) || !clientCredentials.get(id).equals(claims.get("password"))) {
                                 System.out.println("Invalid Credentials: " + id);
                                 writer.write("invalid_credentials\n");
@@ -280,13 +283,6 @@ public class AuthService {
     public static void main(String[] args) {
         try {
             new AuthService();
-            Socket teste = new Socket(InetAddress.getByName("localhost"), 11000);
-            BufferedReader reader = new BufferedReader(new InputStreamReader(teste.getInputStream()));
-            OutputStreamWriter writer = new OutputStreamWriter(teste.getOutputStream());
-            writer.write("invalid_token_example\n");
-            writer.flush();
-            String response = reader.readLine();
-            System.out.println("Response for invalid token: " + response);
         } catch (IOException e) {
             e.printStackTrace();
         }

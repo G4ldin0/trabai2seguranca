@@ -18,7 +18,7 @@ public record SampleData(
 ) {
     @Override
     public String toString() {
-        return STR."SampleData{sensorId='\{sensorId}', timestamp=\{timestamp}, co2=\{co2}, co=\{co}, no2=\{no2}, so2=\{so2}, pm25=\{pm25}, pm10=\{pm10}, humidity=\{humidity}, temperature=\{temperature}, noiseDb=\{noiseDb}, uvIndex=\{uvIndex}}";
+        return STR."SampleData{sensorId=\{sensorId}, timestamp=\{timestamp}, co2=\{co2}, co=\{co}, no2=\{no2}, so2=\{so2}, pm25=\{pm25}, pm10=\{pm10}, humidity=\{humidity}, temperature=\{temperature}, noiseDb=\{noiseDb}, uvIndex=\{uvIndex}}";
     }
 
     public static SampleData fromString(String dataStr) {
