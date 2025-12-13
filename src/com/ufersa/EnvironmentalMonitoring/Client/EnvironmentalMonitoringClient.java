@@ -148,14 +148,15 @@ public class EnvironmentalMonitoringClient {
             }
         }
 
-        // Now use the returned host and port to lookup the RMI registry
+        // Now connect to ACLFirewall (porta 14000) instead of DataCenter directly
         while (this.stub == null) {
             try {
-                this.stub = (DataCenterInterface) LocateRegistry.getRegistry(dataCenterHost, this.registryPort).lookup("DataCenter");
-                System.out.println("Located DataCenter RMI at " + dataCenterHost + ":" + registryPort);
+                // Conectar ao ACLFirewall na porta 14000 (gateway com validação ACL)
+                this.stub = (DataCenterInterface) LocateRegistry.getRegistry("localhost", 14000).lookup("ACLDataCenter");
+                System.out.println("Connected to ACLFirewall RMI at localhost:14000");
                 break;
             } catch (RemoteException | NotBoundException e) {
-                System.out.println("Unable to locate DataCenter via RMI (" + dataCenterHost + ":" + registryPort + "), retrying in 1s...");
+                System.out.println("Unable to locate ACLFirewall via RMI (localhost:14000), retrying in 1s...");
                 try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
             }
         }

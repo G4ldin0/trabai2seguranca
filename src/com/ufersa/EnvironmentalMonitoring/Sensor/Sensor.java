@@ -2,10 +2,7 @@ package com.ufersa.EnvironmentalMonitoring.Sensor;
 import com.ufersa.EnvironmentalMonitoring.Shared.SampleData;
 
 import java.io.IOException;
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
-import java.net.SocketException;
-import java.net.SocketTimeoutException;
+import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.PublicKey;
@@ -44,13 +41,13 @@ public class Sensor{
     private final int locatorServicePort = 10000;
     private final int authServicePort = 11000;
 
-    public Sensor(String id, String location){
+    public Sensor(String id, String location, InetAddress bindAddress){
         this.location = location;
         this.id = id;
         this.rnd = ThreadLocalRandom.current();
         executor = Executors.newScheduledThreadPool(1);
         try {
-            socket = new DatagramSocket();
+            socket = new DatagramSocket(0, bindAddress); // porta aleatória
             requestToken();
             requestEdgeServer();
             generateAESKey();
@@ -273,26 +270,26 @@ public class Sensor{
 
     public static class Mains {
         public static class main1 {
-            public static void main(String[] args) {
-                new Sensor("SENSOR-001", "location1");
+            public static void main(String[] args) throws UnknownHostException {
+                new Sensor("SENSOR-001", "location1", InetAddress.getByName("localhost"));
             }
         }
 
         public static class main2 {
-            public static void main(String[] args) {
-                new Sensor("SENSOR-002", "location1");
+            public static void main(String[] args) throws UnknownHostException {
+                new Sensor("SENSOR-002", "location1", InetAddress.getByName("localhost"));
             }
         }
 
         public static class main3 {
-            public static void main(String[] args) {
-                new Sensor("SENSOR-003", "location2");
+            public static void main(String[] args) throws UnknownHostException {
+                new Sensor("SENSOR-003", "location2", InetAddress.getByName("localhost"));
             }
         }
 
         public static class main4 {
-            public static void main(String[] args) {
-                new Sensor("SENSOR-004", "location2");
+            public static void main(String[] args) throws UnknownHostException {
+                new Sensor("SENSOR-004", "location1", InetAddress.getByName("127.0.0.14"));
             }
         }
     }

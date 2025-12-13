@@ -1,10 +1,23 @@
 package com.ufersa.EnvironmentalMonitoring.Security;
 
+import com.ufersa.EnvironmentalMonitoring.Server.DataCenterInterface;
+
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileWriter;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.rmi.Naming;
+import java.rmi.RemoteException;
+import java.rmi.registry.LocateRegistry;
+import java.rmi.server.RemoteServer;
+import java.rmi.server.UnicastRemoteObject;
+import java.time.LocalDateTime;
+import java.util.concurrent.Executors;
 
 record Pair(String ip, int port) {}
 
@@ -12,11 +25,15 @@ record Pair(String ip, int port) {}
  * Firewall com Access Control List (ACL)
  * Valida todas as requisições contra uma lista de controle de acesso
  */
-public class ACLFirewall extends BaseFireWall {
+public class ACLFirewall extends BaseFireWall implements DataCenterInterface {
 
     private final AccessControlList acl;
     Pair authService = new Pair("localhost", 11000);
     Pair locatorServer = new Pair("localhost", 10000);
+
+    private DataCenterInterface proxyStub;
+    private final java.util.concurrent.ScheduledExecutorService reconnectionExecutor;
+    private final java.io.BufferedWriter logWriter;
 
     public ACLFirewall(int port) {
         super(port);
@@ -24,10 +41,58 @@ public class ACLFirewall extends BaseFireWall {
         // Inicializar ACL
         this.acl = new AccessControlList();
 
+        // Inicializar logging
+        java.io.BufferedWriter tempWriter = null;
+        try {
+            File logFile = new File("ACLLogging.txt");
+            tempWriter = new BufferedWriter(new FileWriter(logFile, true));
+            logToFile(tempWriter, "=== ACLFirewall iniciado em " + java.time.LocalDateTime.now() + " ===");
+        } catch (Exception e) {
+            System.err.println("ACLFirewall: Erro ao inicializar arquivo de log: " + e.getMessage());
+        }
+        this.logWriter = tempWriter;
+
         // Configurar regras mock/iniciais
         initializeMockData();
 
         System.out.println("ACLFirewall: Inicializado com ACL");
+
+        // Inicializar executor para reconexão
+        reconnectionExecutor = Executors.newScheduledThreadPool(1);
+
+        // Conectar ao ProxyFireWall via RMI e agendar reconexões
+        connectToProxyFireWall();
+        scheduleReconnection();
+    }
+
+    /**
+     * Conecta ao objeto remoto do ProxyFireWall
+     */
+    private void connectToProxyFireWall() {
+        if (proxyStub != null) {
+            return; // Já conectado
+        }
+
+        try {
+            // Localizar o ProxyFireWall no registry (porta 13000)
+            proxyStub = (DataCenterInterface) Naming.lookup("rmi://localhost:13000/ProxyDataCenter");
+            System.out.println("ACLFirewall: Conectado ao ProxyFireWall via RMI");
+        } catch (Exception e) {
+            System.err.println("ACLFirewall: Erro ao conectar ao ProxyFireWall: " + e.getMessage());
+            proxyStub = null;
+        }
+    }
+
+    /**
+     * Agenda tentativas periódicas de reconexão
+     */
+    private void scheduleReconnection() {
+        reconnectionExecutor.scheduleAtFixedRate(() -> {
+            if (proxyStub == null) {
+                System.out.println("ACLFirewall: Tentando reconectar ao ProxyFireWall...");
+                connectToProxyFireWall();
+            }
+        }, 5, 5, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     /**
@@ -72,7 +137,7 @@ public class ACLFirewall extends BaseFireWall {
 
         try {
             // Extrair mensagem
-            String message = new String(data, java.nio.charset.StandardCharsets.UTF_8).trim();
+            String message = new String(data, StandardCharsets.UTF_8).trim();
 
             // Formato esperado: DESTINO_IP:DESTINO_PORTA|PAYLOAD
             String[] parts = message.split("\\|", 2);
@@ -101,8 +166,21 @@ public class ACLFirewall extends BaseFireWall {
 
             // Validar contra ACL
             String sourceIP = address.getHostAddress();
+            String timestamp = LocalDateTime.now().toString();
+            boolean allowed = acl.isAllowed("UDP", sourceIP, destIP, destPort);
 
-            if (!acl.isAllowed("UDP", sourceIP, destIP, destPort)) {
+            // Log detalhado
+            String logMessage = String.format(
+                "[%s] UDP | Origem: %s:%d | Destino: %s:%d | Validação ACL: %s | Conteúdo: %s",
+                timestamp,
+                sourceIP, port,
+                destIP, destPort,
+                allowed ? "PERMITIDO" : "NEGADO",
+                payload.length() > 100 ? payload.substring(0, 100) + "..." : payload
+            );
+            logToFile(logMessage);
+
+            if (!allowed) {
                 System.out.println("ACLFirewall: ACESSO NEGADO - UDP de " + sourceIP + " para " + destIP + ":" + destPort);
                 System.out.println("============================================\n");
                 return;
@@ -238,8 +316,20 @@ public class ACLFirewall extends BaseFireWall {
         // Validar contra ACL
         String sourceIP = address.getHostAddress();
         String destIP = "127.0.0.1";
+        String timestamp = java.time.LocalDateTime.now().toString();
+        boolean allowed = acl.isAllowed("TCP", sourceIP, destIP, port);
 
-        if (!acl.isAllowed("TCP", sourceIP, destIP, port)) {
+        // Log detalhado
+        String logMessage = String.format(
+            "[%s] TCP | Origem: %s:%d | Destino: %s:%d | Validação ACL: %s | Conteúdo: <conexão TCP>",
+            timestamp,
+            sourceIP, socket.getPort(),
+            destIP, port,
+            allowed ? "PERMITIDO" : "NEGADO"
+        );
+        logToFile(logMessage);
+
+        if (!allowed) {
             System.out.println("ACLFirewall: ACESSO NEGADO - TCP de " + sourceIP + " para " + destIP + ":" + port);
             System.out.println("============================================\n");
 
@@ -268,25 +358,134 @@ public class ACLFirewall extends BaseFireWall {
     }
 
     /**
+     * Escreve mensagem no arquivo de log
+     */
+    private void logToFile(String message) {
+        logToFile(logWriter, message);
+    }
+
+    /**
+     * Escreve mensagem no arquivo de log usando writer específico
+     */
+    private void logToFile(java.io.BufferedWriter writer, String message) {
+        if (writer != null) {
+            try {
+                writer.write(message);
+                writer.newLine();
+                writer.flush();
+            } catch (Exception e) {
+                System.err.println("Erro ao escrever no log: " + e.getMessage());
+            }
+        }
+    }
+
+    @Override
+    public String generateReport(String encryptedHeader, String encryptedToken, String encryptedSensorId, String encryptedStartDate, String encryptedEndDate) throws RemoteException {
+        System.out.println("\n=== ACLFirewall: Requisição RMI generateReport ===");
+
+        try {
+            // Obter IP do cliente RMI
+            String clientHost = RemoteServer.getClientHost();
+            System.out.println("Cliente RMI: " + clientHost);
+
+            String timestamp = java.time.LocalDateTime.now().toString();
+            boolean allowed = acl.isAllowed("RMI", clientHost, "127.0.0.1", 14000);
+
+            // Log detalhado
+            String logMessage = String.format(
+                "[%s] RMI | Origem: %s | Destino: 127.0.0.1:14000 | Validação ACL: %s | Conteúdo: generateReport(sensorId=%s...)",
+                timestamp,
+                clientHost,
+                allowed ? "PERMITIDO" : "NEGADO",
+                encryptedSensorId != null && encryptedSensorId.length() > 20 ?
+                    encryptedSensorId.substring(0, 20) : encryptedSensorId
+            );
+            logToFile(logMessage);
+
+            // Validar contra ACL - RMI na porta 12000 (ou 14000 do ACLFirewall)
+            if (!allowed) {
+                System.err.println("ACLFirewall: ACESSO NEGADO - RMI de " + clientHost);
+                System.out.println("===========================================\n");
+                throw new RemoteException("Acesso negado pela ACL", new NoSuchAccess("Cliente " + clientHost + " não tem permissão para acessar generateReport"));
+            }
+
+            System.out.println("ACLFirewall: ACESSO PERMITIDO - RMI de " + clientHost);
+
+            // Verificar se ProxyFireWall está conectado
+            if (proxyStub == null) {
+                System.err.println("ACLFirewall: ProxyFireWall não está conectado!");
+                throw new RemoteException("ProxyFireWall não disponível");
+            }
+
+            // Encaminhar para ProxyFireWall
+            System.out.println("ACLFirewall: Encaminhando para ProxyFireWall...");
+            String report = proxyStub.generateReport(encryptedHeader, encryptedToken, encryptedSensorId, encryptedStartDate, encryptedEndDate);
+
+            System.out.println("ACLFirewall: Relatório gerado com sucesso");
+            System.out.println("===========================================\n");
+
+            return report;
+
+        } catch (java.rmi.server.ServerNotActiveException e) {
+            System.err.println("ACLFirewall: Não foi possível obter IP do cliente");
+            throw new RemoteException("Erro ao validar cliente", e);
+        }
+    }
+
+    /**
      * Main para testar o ACLFirewall
      */
     public static void main() {
         int port = 8080; // Porta padrão
 
-        ACLFirewall firewall = new ACLFirewall(port);
+        try {
+            ACLFirewall firewall = new ACLFirewall(port);
 
-        // Adicionar shutdown hook
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.println("\n=== Encerrando ACLFirewall ===");
-            AccessControlList aclRef = firewall.getACL();
-            System.out.println("Regras carregadas:");
-            System.out.println("  - UDP rules: " + aclRef.UDPrules.size());
-            System.out.println("  - TCP rules: " + aclRef.TCPrules.size());
-            System.out.println("  - RMI rules: " + aclRef.RMIrules.size());
-            firewall.stop();
-        }));
+            // Adicionar regra RMI wildcard - permite qualquer IP de origem
+            firewall.getACL().addRule("RMI", "0.0.0.0", "127.0.0.1", 14000);
+            System.out.println("ACLFirewall: Regra RMI wildcard adicionada (permite qualquer cliente)");
 
-        System.out.println("\nACLFirewall rodando na porta UDP:" + port + " e TCP:" + (port + 1));
-        System.out.println("Pressione Ctrl+C para encerrar\n");
+            // Exportar como objeto RMI na porta 14000
+            DataCenterInterface aclStub = (DataCenterInterface) UnicastRemoteObject.exportObject(firewall, 14000);
+            LocateRegistry.createRegistry(14000);
+            LocateRegistry.getRegistry(14000).rebind("ACLDataCenter", aclStub);
+
+            System.out.println("ACLFirewall: Objeto RMI exportado na porta 14000");
+
+            // Adicionar shutdown hook
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                System.out.println("\n=== Encerrando ACLFirewall ===");
+
+                // Encerrar executor de reconexão
+                if (firewall.reconnectionExecutor != null && !firewall.reconnectionExecutor.isShutdown()) {
+                    firewall.reconnectionExecutor.shutdown();
+                    try {
+                        if (!firewall.reconnectionExecutor.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                            firewall.reconnectionExecutor.shutdownNow();
+                        }
+                    } catch (InterruptedException e) {
+                        firewall.reconnectionExecutor.shutdownNow();
+                    }
+                }
+
+                AccessControlList aclRef = firewall.getACL();
+                System.out.println("Regras carregadas:");
+                System.out.println("  - UDP rules: " + aclRef.UDPrules.size());
+                System.out.println("  - TCP rules: " + aclRef.TCPrules.size());
+                System.out.println("  - RMI rules: " + aclRef.RMIrules.size());
+                firewall.stop();
+            }));
+
+            System.out.println("\nACLFirewall rodando:");
+            System.out.println("  - UDP: porta " + port);
+            System.out.println("  - TCP: porta " + (port + 1));
+            System.out.println("  - RMI: porta 14000 (ACLDataCenter)");
+            System.out.println("Pressione Ctrl+C para encerrar\n");
+
+        } catch (Exception e) {
+            System.err.println("Erro ao iniciar ACLFirewall: " + e.getMessage());
+            e.printStackTrace();
+        }
     }
+
 }

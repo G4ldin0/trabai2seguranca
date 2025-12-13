@@ -1,11 +1,13 @@
 package com.ufersa.EnvironmentalMonitoring.Security;
 
+import com.ufersa.EnvironmentalMonitoring.Server.DataCenterInterface;
+
 import java.io.IOException;
 import java.net.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-abstract public class BaseFireWall {
+abstract public class BaseFireWall implements DataCenterInterface {
     private final DatagramSocket udpSocket;
     private final ServerSocket tcpSocket;
     private final ExecutorService threadPool;
