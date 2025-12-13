@@ -190,14 +190,33 @@ public class EdgeServer {
     private void connectToauthService(){
         if (authSocket == null){
             try {
+                // Conectar ao ProxyFireWall (porta 9001 TCP) ao invés de diretamente ao AuthService
                 authSocket = new Socket();
-                authSocket.connect(new InetSocketAddress("localhost", 11000), 4900);
-                authReader = new BufferedReader(new InputStreamReader(authSocket.getInputStream()));
+                authSocket.connect(new InetSocketAddress("localhost", 9001), 4900);
+
                 authWriter = new PrintWriter(new OutputStreamWriter(authSocket.getOutputStream()), true);
-                System.out.println("Conectado ao serviço de autenticação.");
+                authReader = new BufferedReader(new InputStreamReader(authSocket.getInputStream()));
+
+                // Enviar comando CONNECT para estabelecer proxy com AuthService
+                authWriter.println("CONNECT:localhost:11000");
+
+                // Aguardar confirmação do proxy
+                String response = authReader.readLine();
+                if (response == null || !response.equals("CONNECTED")) {
+                    System.err.println("Falha ao estabelecer proxy com AuthService: " + response);
+                    authSocket.close();
+                    authSocket = null;
+                    authWriter = null;
+                    authReader = null;
+                    return;
+                }
+
+                System.out.println("Conectado ao AuthService via ProxyFireWall.");
             } catch (IOException e) {
                 authSocket = null;
-                System.err.println("Falha ao conectar ao serviço de autenticação: " + e.getMessage());
+                authWriter = null;
+                authReader = null;
+                System.err.println("Falha ao conectar ao ProxyFireWall para AuthService: " + e.getMessage());
             }
         }
     }

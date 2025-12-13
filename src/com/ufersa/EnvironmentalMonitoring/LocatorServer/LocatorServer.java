@@ -53,7 +53,6 @@ public class LocatorServer {
                     break;
 
                 case "register":
-                    System.out.println("entrei");
                     if (parts.length < 5) {
                         socket.send(new DatagramPacket("invalid request".getBytes(), "invalid request".length(), p.getAddress(), p.getPort()));
                         System.out.println("debug: invalid request received (insufficient parts)");

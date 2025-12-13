@@ -1,5 +1,6 @@
 package com.ufersa.EnvironmentalMonitoring.Security;
 
+import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 
@@ -7,8 +8,10 @@ public class ProxyFireWall extends BaseFireWall{
 
     public ProxyFireWall(int port) {
         super(port);
+
         System.out.println("ProxyFireWall: Inicializado na porta " + port);
         System.out.println("ProxyFireWall: Pronto para encaminhar mensagens");
+        System.out.println("ProxyFireWall: Sistema de proxy TCP bidirecional ativado");
     }
 
     @Override
@@ -64,66 +67,119 @@ public class ProxyFireWall extends BaseFireWall{
     }
 
     @Override
-    protected void tcpProcessMessage(Socket socket) {
-        System.out.println("\n=== ProxyFireWall: Processando conexão TCP ===");
-        System.out.println("Origem: " + socket.getRemoteSocketAddress());
+    protected void tcpProcessMessage(Socket serverSocket) {
+        System.out.println("\n=== ProxyFireWall: Nova conexão TCP ===");
+        System.out.println("Servidor: " + serverSocket.getRemoteSocketAddress());
+
+        Socket serviceSocket = null;
+        BufferedReader serverReader = null;
+        PrintWriter serverWriter = null;
+        BufferedReader serviceReader = null;
+        PrintWriter serviceWriter = null;
 
         try {
-            // Ler dados da conexão
-            byte[] buffer = new byte[8192];
-            int bytesRead = socket.getInputStream().read(buffer);
+            // Configurar streams do servidor
+            serverReader = new BufferedReader(new InputStreamReader(serverSocket.getInputStream()));
+            serverWriter = new PrintWriter(serverSocket.getOutputStream(), true);
 
-            if (bytesRead <= 0) {
-                System.err.println("ProxyFireWall: Nenhum dado recebido");
-                System.out.println("===========================================\n");
+            // Ler primeira mensagem: CONNECT:IP:PORTA
+            String firstLine = serverReader.readLine();
+
+            if (firstLine == null || firstLine.trim().isEmpty()) {
+                System.err.println("ProxyFireWall: Primeira mensagem vazia");
                 return;
             }
 
-            byte[] data = new byte[bytesRead];
-            System.arraycopy(buffer, 0, data, 0, bytesRead);
+            System.out.println("Comando: " + firstLine);
 
-            String message = new String(data, StandardCharsets.UTF_8).trim();
-            System.out.println("Tamanho: " + bytesRead + " bytes");
-
-            // Formato esperado: DESTINO_IP:DESTINO_PORTA|PAYLOAD
-            String[] parts = message.split("\\|", 2);
-            if (parts.length < 2) {
-                System.err.println("ProxyFireWall: Formato inválido - esperado: DESTINO_IP:DESTINO_PORTA|PAYLOAD");
-                System.out.println("===========================================\n");
+            // Parse CONNECT:IP:PORTA
+            if (!firstLine.startsWith("CONNECT:")) {
+                System.err.println("ProxyFireWall: Formato inválido - esperado: CONNECT:IP:PORTA");
                 return;
             }
 
-            String headerDestination = parts[0];
-            String payload = parts[1];
-
-            // Parse do destino
-            String[] destParts = headerDestination.split(":");
-            if (destParts.length < 2) {
-                System.err.println("ProxyFireWall: Formato de destino inválido - esperado: IP:PORTA");
-                System.out.println("===========================================\n");
+            String[] parts = firstLine.split(":");
+            if (parts.length < 3) {
+                System.err.println("ProxyFireWall: Formato de conexão inválido");
                 return;
             }
 
-            String destIP = destParts[0];
-            int destPort = Integer.parseInt(destParts[1]);
+            String serviceIP = parts[1];
+            int servicePort = Integer.parseInt(parts[2]);
 
-            System.out.println("Destino extraído: " + destIP + ":" + destPort);
-            System.out.println("Payload size: " + payload.length() + " bytes");
+            System.out.println("Conectando ao serviço: " + serviceIP + ":" + servicePort);
 
-            // Encaminhar payload para o destino via TCP
-            forwardTCPMessage(payload.getBytes(StandardCharsets.UTF_8), destIP, destPort);
+            // Conectar ao serviço
+            serviceSocket = new Socket(serviceIP, servicePort);
+            serviceReader = new BufferedReader(new InputStreamReader(serviceSocket.getInputStream()));
+            serviceWriter = new PrintWriter(serviceSocket.getOutputStream(), true);
 
-            System.out.println("ProxyFireWall: Mensagem TCP encaminhada com sucesso");
-            System.out.println("===========================================\n");
+            System.out.println("Conexão estabelecida com serviço!");
+
+            // Enviar CONNECTED para o SERVIDOR (não para o serviço!)
+            serverWriter.println("CONNECTED");
+
+            System.out.println("ProxyFireWall: Proxy estabelecido!");
+            System.out.println("  Servidor: " + serverSocket.getRemoteSocketAddress());
+            System.out.println("  Serviço: " + serviceIP + ":" + servicePort);
+            System.out.println("===========================================");
+
+            // Loop: processar mensagens bidirecionalmente
+            final BufferedReader finalServiceReader = serviceReader;
+            final PrintWriter finalServerWriter = serverWriter;
+            final BufferedReader finalServerReader = serverReader;
+            final PrintWriter finalServiceWriter = serviceWriter;
+
+            // Thread para Serviço → Servidor
+            Thread serviceToServer = new Thread(() -> {
+                try {
+                    String line;
+                    while ((line = finalServiceReader.readLine()) != null) {
+                        System.out.println("ProxyFireWall: Serviço → Servidor | " +
+                                         line.substring(0, Math.min(80, line.length())));
+                        finalServerWriter.println(line);
+                    }
+                } catch (IOException e) {
+                    System.err.println("ProxyFireWall: Conexão com serviço fechada");
+                }
+            });
+            serviceToServer.start();
+
+            // Loop principal: Servidor → Serviço (bloqueia aqui)
+            String line;
+            while ((line = finalServerReader.readLine()) != null) {
+                System.out.println("ProxyFireWall: Servidor → Serviço | " +
+                                 line.substring(0, Math.min(80, line.length())));
+                finalServiceWriter.println(line);
+            }
+
+            System.out.println("ProxyFireWall: Servidor desconectou");
+
+            // Aguardar thread terminar
+            serviceToServer.join(1000);
 
         } catch (NumberFormatException e) {
-            System.err.println("ProxyFireWall: Porta inválida no cabeçalho: " + e.getMessage());
-            System.out.println("===========================================\n");
+            System.err.println("ProxyFireWall: Porta inválida: " + e.getMessage());
         } catch (Exception e) {
-            System.err.println("ProxyFireWall: Erro ao processar conexão TCP: " + e.getMessage());
-            e.printStackTrace();
-            System.out.println("===========================================\n");
+            System.err.println("ProxyFireWall: Erro no proxy: " + e.getMessage());
+        } finally {
+            // Fechar tudo
+            closeQuietly(serverReader);
+            closeQuietly(serverWriter);
+            closeQuietly(serviceReader);
+            closeQuietly(serviceWriter);
+            closeQuietly(serverSocket);
+            closeQuietly(serviceSocket);
+            System.out.println("ProxyFireWall: Conexão encerrada\n");
         }
+    }
+
+    private void closeQuietly(Closeable closeable) {
+        try {
+            if (closeable != null) {
+                closeable.close();
+            }
+        } catch (IOException ignored) {}
     }
 
     /**
@@ -171,6 +227,8 @@ public class ProxyFireWall extends BaseFireWall{
             e.printStackTrace();
         }
     }
+
+
 
     /**
      * Main para executar o ProxyFireWall
